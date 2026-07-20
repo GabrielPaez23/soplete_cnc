@@ -751,26 +751,19 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
-<script type="importmap">
-{
-    "imports": {
-        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
-        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
-    }
-}
-</script>
-<script type="module">
-    import * as THREE from 'three';
-    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/loaders/GLTFLoader.js"></script>
+<script>
+    // Visor 3D CNC: usa la distribución clásica de Three.js para ser compatible
+    // con navegadores que no soportan import maps o módulos ES modernos.
     const sliderVal = document.getElementById('val-presion');
     const consoleBox = document.getElementById('cnc-console');
     const canvas = document.getElementById('cnc-canvas');
     const viewerHud = document.getElementById('viewer-hud');
 
     let robotModel = null;
-    let targetPosition = new THREE.Vector3(0, 0, 0);
+    let targetPosition = null;
     let pollingTimer = null;
     const workScale = 0.03;
     const lerpFactor = 0.08;
@@ -779,93 +772,118 @@ HTML_TEMPLATE = """
         sliderVal.innerText = parseFloat(val).toFixed(1) + ' bar';
     };
 
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x1e1e24);
-
-    const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 1000);
-    camera.position.set(5, 5, 7);
-
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.outputColorSpace = THREE.SRGBColorSpace;
-    renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.15;
-
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
-    controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
-    controls.enableZoom = true;
-    controls.target.set(2.5, 0, 2.5);
-
-    scene.add(new THREE.AmbientLight(0xffffff, 1.2));
-    const keyLight = new THREE.DirectionalLight(0xffffff, 4.5);
-    keyLight.position.set(6, 10, 4);
-    scene.add(keyLight);
-
-    const fillLight = new THREE.DirectionalLight(0x88ccff, 1.4);
-    fillLight.position.set(-5, 4, -3);
-    scene.add(fillLight);
-
-    const grid = new THREE.GridHelper(12, 24, 0x00f0ff, 0x2f3b4a);
-    scene.add(grid);
-
-    const axes = new THREE.AxesHelper(3);
-    scene.add(axes);
-
-    const loader = new GLTFLoader();
-    loader.load('/models/brazo_cnc.glb', (gltf) => {
-        robotModel = gltf.scene;
-        robotModel.position.copy(targetPosition);
-        robotModel.scale.setScalar(1);
-        scene.add(robotModel);
-        viewerHud.textContent = 'Modelo GLB cargado. OrbitControls: rotar con clic izquierdo, zoom con scroll.';
-    }, undefined, (error) => {
-        viewerHud.textContent = 'No se pudo cargar brazo_cnc.glb. Revise la consola del navegador.';
-        consoleBox.innerHTML += `\n>> [VISOR 3D] Error cargando GLB: ${error.message}\n`;
-    });
-
-    function resizeRenderer() {
-        const { clientWidth, clientHeight } = canvas.parentElement;
-        renderer.setSize(clientWidth, clientHeight, false);
-        camera.aspect = clientWidth / clientHeight;
-        camera.updateProjectionMatrix();
+    function registrarVisor(mensaje) {
+        viewerHud.textContent = mensaje;
+        consoleBox.innerHTML += `\n>> [VISOR 3D] ${mensaje}\n`;
+        consoleBox.scrollTop = consoleBox.scrollHeight;
     }
 
-    function mapExcelToScene({ x = 0, y = 0, z = 0 }) {
-        return new THREE.Vector3(x * workScale, z * workScale, y * workScale);
+    function dependenciasThreeDisponibles() {
+        return Boolean(window.THREE && THREE.OrbitControls && THREE.GLTFLoader);
     }
 
-    async function actualizarCoordenadasDesdeExcel() {
-        const figura = document.getElementById('select-figura').value;
-        const material = document.getElementById('select-material').value;
-        const presion = document.getElementById('input-presion').value;
-        const params = new URLSearchParams({ figura, material, presion_gas: presion });
-        const response = await fetch(`/api/coordenadas?${params.toString()}`);
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const data = await response.json();
-        targetPosition = mapExcelToScene(data);
-        viewerHud.textContent = `X:${data.x} Y:${data.y} Z:${data.z} | Gas:${data.presion_gas} bar | ${data.material} | ${data.figura} | Pasos:${data.pasos_motor}`;
-    }
+    if (!dependenciasThreeDisponibles()) {
+        registrarVisor('No se pudieron cargar Three.js/OrbitControls/GLTFLoader. Verifique conexión a cdn.jsdelivr.net o instale los assets localmente.');
+    } else {
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1e1e24);
 
-    function iniciarPollingCoordenadas() {
-        if (pollingTimer) clearInterval(pollingTimer);
-        actualizarCoordenadasDesdeExcel().catch((err) => {
-            consoleBox.innerHTML += `\n>> [API COORDENADAS] ${err.message}\n`;
+        const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 1000);
+        camera.position.set(5, 5, 7);
+
+        const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.outputEncoding = THREE.sRGBEncoding;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.15;
+
+        const controls = new THREE.OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.08;
+        controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
+        controls.enableZoom = true;
+        controls.target.set(2.5, 0, 2.5);
+
+        targetPosition = new THREE.Vector3(0, 0, 0);
+
+        scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+        const keyLight = new THREE.DirectionalLight(0xffffff, 4.5);
+        keyLight.position.set(6, 10, 4);
+        scene.add(keyLight);
+
+        const fillLight = new THREE.DirectionalLight(0x88ccff, 1.4);
+        fillLight.position.set(-5, 4, -3);
+        scene.add(fillLight);
+
+        const grid = new THREE.GridHelper(12, 24, 0x00f0ff, 0x2f3b4a);
+        scene.add(grid);
+
+        const axes = new THREE.AxesHelper(3);
+        scene.add(axes);
+
+        const loader = new THREE.GLTFLoader();
+        loader.load('/models/brazo_cnc.glb', function onLoad(gltf) {
+            robotModel = gltf.scene;
+            robotModel.position.copy(targetPosition);
+            robotModel.scale.setScalar(1);
+            scene.add(robotModel);
+            registrarVisor('Modelo GLB cargado. Rotar: clic izquierdo. Zoom: rueda del mouse.');
+        }, undefined, function onError(error) {
+            registrarVisor(`No se pudo cargar brazo_cnc.glb: ${error.message || error}`);
         });
-        pollingTimer = setInterval(() => {
-            actualizarCoordenadasDesdeExcel().catch((err) => {
-                consoleBox.innerHTML += `\n>> [API COORDENADAS] ${err.message}\n`;
-            });
-        }, 500);
-    }
 
-    function animate() {
-        requestAnimationFrame(animate);
+        function resizeRenderer() {
+            const clientWidth = canvas.parentElement.clientWidth;
+            const clientHeight = canvas.parentElement.clientHeight;
+            renderer.setSize(clientWidth, clientHeight, false);
+            camera.aspect = clientWidth / clientHeight;
+            camera.updateProjectionMatrix();
+        }
+
+        function mapExcelToScene(data) {
+            const x = Number(data.x || 0);
+            const y = Number(data.y || 0);
+            const z = Number(data.z || 0);
+            return new THREE.Vector3(x * workScale, z * workScale, y * workScale);
+        }
+
+        async function actualizarCoordenadasDesdeExcel() {
+            const figura = document.getElementById('select-figura').value;
+            const material = document.getElementById('select-material').value;
+            const presion = document.getElementById('input-presion').value;
+            const params = new URLSearchParams({ figura, material, presion_gas: presion });
+            const response = await fetch(`/api/coordenadas?${params.toString()}`);
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
+            const data = await response.json();
+            targetPosition = mapExcelToScene(data);
+            viewerHud.textContent = `X:${data.x} Y:${data.y} Z:${data.z} | Gas:${data.presion_gas} bar | ${data.material} | ${data.figura} | Pasos:${data.pasos_motor}`;
+        }
+
+        function iniciarPollingCoordenadas() {
+            if (pollingTimer) clearInterval(pollingTimer);
+            actualizarCoordenadasDesdeExcel().catch(function onError(err) {
+                registrarVisor(`API coordenadas: ${err.message}`);
+            });
+            pollingTimer = setInterval(function poll() {
+                actualizarCoordenadasDesdeExcel().catch(function onError(err) {
+                    registrarVisor(`API coordenadas: ${err.message}`);
+                });
+            }, 500);
+        }
+
+        function animate() {
+            requestAnimationFrame(animate);
+            resizeRenderer();
+            if (robotModel) robotModel.position.lerp(targetPosition, lerpFactor);
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        window.iniciarPollingCoordenadas = iniciarPollingCoordenadas;
+        window.addEventListener('resize', resizeRenderer);
         resizeRenderer();
-        if (robotModel) robotModel.position.lerp(targetPosition, lerpFactor);
-        controls.update();
-        renderer.render(scene, camera);
+        iniciarPollingCoordenadas();
+        animate();
     }
 
     window.enviarPlanificacion = async function enviarPlanificacion(e) {
@@ -897,8 +915,8 @@ HTML_TEMPLATE = """
                 document.getElementById('complex-badge').style.display = data.geometria_compleja ? 'block' : 'none';
                 paramsBox.style.display = 'grid';
                 consoleBox.innerHTML += '>> [DFS] Ruta aprobada. El visor 3D leerá /api/coordenadas cada 500ms.\n';
-                data.listado_pasos.forEach((paso) => { consoleBox.innerHTML += `${paso}\n`; });
-                iniciarPollingCoordenadas();
+                data.listado_pasos.forEach(function imprimirPaso(paso) { consoleBox.innerHTML += `${paso}\n`; });
+                if (typeof window.iniciarPollingCoordenadas === 'function') window.iniciarPollingCoordenadas();
             } else {
                 expertCard.className = 'expert-card error';
                 expertTitle.textContent = 'ALERTA - BLOQUEO DE SEGURIDAD';
@@ -911,11 +929,6 @@ HTML_TEMPLATE = """
             consoleBox.innerHTML += `\n>> [ERROR COMUNICACIÓN] ${err.message}\n`;
         }
     };
-
-    window.addEventListener('resize', resizeRenderer);
-    resizeRenderer();
-    iniciarPollingCoordenadas();
-    animate();
 </script>
 </body>
 </html>
