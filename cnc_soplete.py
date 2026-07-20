@@ -1,13 +1,15 @@
 import os
 import sys
 import pandas as pd
-from flask import Flask, request, jsonify, render_template_string
+from flask import Flask, request, jsonify, render_template_string, send_from_directory
 
 # Inicializar aplicación Flask
 app = Flask(__name__)
 
 # Definir la ruta de la base de conocimientos
 EXCEL_PATH = "dataset_de_cnc.xlsx"
+MODEL_FILENAME = "brazo_cnc.glb"
+_current_coord_index = 0
 
 def cargar_base_conocimientos():
     """
@@ -527,15 +529,31 @@ HTML_TEMPLATE = """
             display: flex;
             justify-content: center;
             align-items: center;
+            height: 480px;
             box-shadow: inset 0 0 20px rgba(0, 0, 0, 0.8);
         }
 
         canvas {
             display: block;
             width: 100%;
-            max-width: 850px;
-            height: 480px;
+            height: 100%;
             background-color: #1e1e24;
+        }
+
+        .viewer-hud {
+            position: absolute;
+            left: 16px;
+            bottom: 16px;
+            z-index: 2;
+            background: rgba(9, 9, 12, 0.72);
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 10px 12px;
+            color: var(--text-secondary);
+            font-family: var(--font-mono);
+            font-size: 11px;
+            line-height: 1.5;
+            pointer-events: none;
         }
 
         /* Terminal Console */
@@ -712,6 +730,7 @@ HTML_TEMPLATE = """
             <!-- Contenedor del Canvas -->
             <div class="canvas-container">
                 <canvas id="cnc-canvas" width="850" height="480"></canvas>
+                <div class="viewer-hud" id="viewer-hud">Cargando visor 3D...</div>
             </div>
 
             <!-- Panel de Terminal -->
@@ -732,389 +751,201 @@ HTML_TEMPLATE = """
     </div>
 </div>
 
-<script>
-    // Referencias de elementos
+<script type="importmap">
+{
+    "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+    }
+}
+</script>
+<script type="module">
+    import * as THREE from 'three';
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+
     const sliderVal = document.getElementById('val-presion');
     const consoleBox = document.getElementById('cnc-console');
     const canvas = document.getElementById('cnc-canvas');
-    const ctx = canvas.getContext('2d');
-    
-    let animationId = null;
+    const viewerHud = document.getElementById('viewer-hud');
 
-    // Inicializar la grilla oscura en el canvas al cargar
-    resetCanvas();
+    let robotModel = null;
+    let targetPosition = new THREE.Vector3(0, 0, 0);
+    let pollingTimer = null;
+    const workScale = 0.03;
+    const lerpFactor = 0.08;
 
-    function actualizarSlider(val) {
+    window.actualizarSlider = function actualizarSlider(val) {
         sliderVal.innerText = parseFloat(val).toFixed(1) + ' bar';
+    };
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x1e1e24);
+
+    const camera = new THREE.PerspectiveCamera(55, 1, 0.1, 1000);
+    camera.position.set(5, 5, 7);
+
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.15;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.08;
+    controls.mouseButtons.LEFT = THREE.MOUSE.ROTATE;
+    controls.enableZoom = true;
+    controls.target.set(2.5, 0, 2.5);
+
+    scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 4.5);
+    keyLight.position.set(6, 10, 4);
+    scene.add(keyLight);
+
+    const fillLight = new THREE.DirectionalLight(0x88ccff, 1.4);
+    fillLight.position.set(-5, 4, -3);
+    scene.add(fillLight);
+
+    const grid = new THREE.GridHelper(12, 24, 0x00f0ff, 0x2f3b4a);
+    scene.add(grid);
+
+    const axes = new THREE.AxesHelper(3);
+    scene.add(axes);
+
+    const loader = new GLTFLoader();
+    loader.load('/models/brazo_cnc.glb', (gltf) => {
+        robotModel = gltf.scene;
+        robotModel.position.copy(targetPosition);
+        robotModel.scale.setScalar(1);
+        scene.add(robotModel);
+        viewerHud.textContent = 'Modelo GLB cargado. OrbitControls: rotar con clic izquierdo, zoom con scroll.';
+    }, undefined, (error) => {
+        viewerHud.textContent = 'No se pudo cargar brazo_cnc.glb. Revise la consola del navegador.';
+        consoleBox.innerHTML += `\n>> [VISOR 3D] Error cargando GLB: ${error.message}\n`;
+    });
+
+    function resizeRenderer() {
+        const { clientWidth, clientHeight } = canvas.parentElement;
+        renderer.setSize(clientWidth, clientHeight, false);
+        camera.aspect = clientWidth / clientHeight;
+        camera.updateProjectionMatrix();
     }
 
-    function resetCanvas() {
-        ctx.fillStyle = '#1e1e24';
-        ctx.fillRect(0, 0, canvas.width, canvas.height);
-        
-        // Dibujar grilla fina
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-        ctx.lineWidth = 1;
-        for (let x = 0; x < canvas.width; x += 30) {
-            ctx.beginPath();
-            ctx.moveTo(x, 0);
-            ctx.lineTo(x, canvas.height);
-            ctx.stroke();
-        }
-        for (let y = 0; y < canvas.height; y += 30) {
-            ctx.beginPath();
-            ctx.moveTo(0, y);
-            ctx.lineTo(canvas.width, y);
-            ctx.stroke();
-        }
-        
-        // Ejes X/Y iniciales
-        ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
-        ctx.moveTo(60, canvas.height - 60);
-        ctx.lineTo(canvas.width - 20, canvas.height - 60);
-        ctx.stroke();
-        
-        ctx.beginPath();
-        ctx.moveTo(60, canvas.height - 60);
-        ctx.lineTo(60, 20);
-        ctx.stroke();
-        
-        // Punto de origen
-        ctx.beginPath();
-        ctx.arc(60, canvas.height - 60, 6, 0, 2 * Math.PI);
-        ctx.fillStyle = '#00ff88';
-        ctx.fill();
-        
-        ctx.fillStyle = '#00ff88';
-        ctx.font = 'bold 10px Outfit';
-        ctx.fillText('Origen (0,0)', 70, canvas.height - 65);
+    function mapExcelToScene({ x = 0, y = 0, z = 0 }) {
+        return new THREE.Vector3(x * workScale, z * workScale, y * workScale);
     }
 
-    async function enviarPlanificacion(e) {
+    async function actualizarCoordenadasDesdeExcel() {
+        const figura = document.getElementById('select-figura').value;
+        const material = document.getElementById('select-material').value;
+        const presion = document.getElementById('input-presion').value;
+        const params = new URLSearchParams({ figura, material, presion_gas: presion });
+        const response = await fetch(`/api/coordenadas?${params.toString()}`);
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const data = await response.json();
+        targetPosition = mapExcelToScene(data);
+        viewerHud.textContent = `X:${data.x} Y:${data.y} Z:${data.z} | Gas:${data.presion_gas} bar | ${data.material} | ${data.figura} | Pasos:${data.pasos_motor}`;
+    }
+
+    function iniciarPollingCoordenadas() {
+        if (pollingTimer) clearInterval(pollingTimer);
+        actualizarCoordenadasDesdeExcel().catch((err) => {
+            consoleBox.innerHTML += `\n>> [API COORDENADAS] ${err.message}\n`;
+        });
+        pollingTimer = setInterval(() => {
+            actualizarCoordenadasDesdeExcel().catch((err) => {
+                consoleBox.innerHTML += `\n>> [API COORDENADAS] ${err.message}\n`;
+            });
+        }, 500);
+    }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        resizeRenderer();
+        if (robotModel) robotModel.position.lerp(targetPosition, lerpFactor);
+        controls.update();
+        renderer.render(scene, camera);
+    }
+
+    window.enviarPlanificacion = async function enviarPlanificacion(e) {
         e.preventDefault();
-        
         const figura = document.getElementById('select-figura').value;
         const material = document.getElementById('select-material').value;
         const presion = parseFloat(document.getElementById('input-presion').value);
-        
-        // Limpiar animaciones previas
-        if (animationId) {
-            clearTimeout(animationId);
-            animationId = null;
-        }
-        
-        // Registrar en terminal inicio de petición
-        consoleBox.innerHTML = `>> Solicitando validación del sistema experto y planificación DFS para Figura: ${figura}, Material: ${material}, Presión: ${presion.toFixed(1)} bar...\\n`;
-        consoleBox.scrollTop = consoleBox.scrollHeight;
-        
+        consoleBox.innerHTML = `>> Validando Figura: ${figura}, Material: ${material}, Presión: ${presion.toFixed(1)} bar...\n`;
+
         try {
             const response = await fetch('/api/planificar', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ figura, material, presion_gas: presion })
             });
-            
             const data = await response.json();
-            
             const expertCard = document.getElementById('expert-card');
             const expertTitle = document.getElementById('expert-title');
             const expertMsg = document.getElementById('expert-message');
-            const resPotencia = document.getElementById('res-potencia');
-            const resVelocidad = document.getElementById('res-velocidad');
-            const resPresionMin = document.getElementById('res-presion-min');
-            const complexBadge = document.getElementById('complex-badge');
-            
-            if (data.aprobado) {
-                // Caso exitoso - Luz verde
-                expertCard.className = 'expert-card success';
-                expertTitle.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path><polyline points="22 4 12 14.01 9 11.01"></polyline></svg> SISTEMA OPERATIVO - LUZ VERDE`;
-                expertMsg.innerText = data.motivo;
-                
-                // Cargar valores recomendados
-                resPotencia.innerText = data.potencia;
-                resVelocidad.innerText = data.velocidad;
-                resPresionMin.innerText = `${data.presion_min.toFixed(1)} bar`;
-                
-                document.getElementById('expert-params-box').style.display = 'grid';
-                
-                if (data.geometria_compleja) {
-                    complexBadge.style.display = 'block';
-                    complexBadge.innerText = "Mitigación de Inercia Activa (G01 Fino)";
-                } else {
-                    complexBadge.style.display = 'none';
-                }
-                
-                // Mostrar pasos en consola
-                consoleBox.innerHTML += `>> [SISTEMA EXPERTO] Aprobado. Iniciando planificación LIFO DFS...\\n`;
-                data.listado_pasos.forEach(paso => {
-                    consoleBox.innerHTML += `${paso}\\n`;
-                });
-                consoleBox.scrollTop = consoleBox.scrollHeight;
-                
-                // Iniciar simulación de trazado en el canvas
-                animarCNC(data.coordenadas);
-                
-            } else {
-                // Caso rechazado - Luz roja (Bloqueo de seguridad)
-                expertCard.className = 'expert-card error';
-                expertTitle.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg> ALERTA - BLOQUEO DE SEGURIDAD`;
-                expertMsg.innerText = data.motivo;
-                
-                document.getElementById('expert-params-box').style.display = 'none';
-                
-                consoleBox.innerHTML += `\\n>> [ERROR] BLOQUEO DE SEGURIDAD: Inferencia abortada. Motivo: ${data.motivo}\\n`;
-                consoleBox.scrollTop = consoleBox.scrollHeight;
-                
-                // Limpiar y resetear el canvas (no hay animación por seguridad)
-                resetCanvas();
-            }
-            
-        } catch (err) {
-            consoleBox.innerHTML += `\\n>> [ERROR COMUNICACIÓN] Error al conectar con el servidor: ${err.message}\\n`;
-            consoleBox.scrollTop = consoleBox.scrollHeight;
-        }
-    }
+            const paramsBox = document.getElementById('expert-params-box');
 
-    function animarCNC(coordenadas) {
-        const scale = 2.0;
-        const marginLeft = 60;
-        const marginBottom = 60;
-        
-        function toCanvas(x, y) {
-            return {
-                cx: marginLeft + x * scale,
-                cy: canvas.height - marginBottom - y * scale
-            };
-        }
-        
-        let currentStep = 0;
-        let t = 0; 
-        const speedFactor = 0.08; // Velocidad de la animación (tasa de incremento)
-        let lineHistory = [];
-        
-        function drawGrid() {
-            ctx.fillStyle = '#1e1e24';
-            ctx.fillRect(0, 0, canvas.width, canvas.height);
-            
-            // Grilla fina
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.05)';
-            ctx.lineWidth = 1;
-            for (let x = 0; x < canvas.width; x += 30) {
-                ctx.beginPath();
-                ctx.moveTo(x, 0);
-                ctx.lineTo(x, canvas.height);
-                ctx.stroke();
-            }
-            for (let y = 0; y < canvas.height; y += 30) {
-                ctx.beginPath();
-                ctx.moveTo(0, y);
-                ctx.lineTo(canvas.width, y);
-                ctx.stroke();
-            }
-            
-            // Ejes X e Y
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.2)';
-            ctx.lineWidth = 2;
-            
-            // Eje X
-            ctx.beginPath();
-            ctx.moveTo(marginLeft, canvas.height - marginBottom);
-            ctx.lineTo(canvas.width - 20, canvas.height - marginBottom);
-            ctx.stroke();
-            
-            // Eje Y
-            ctx.beginPath();
-            ctx.moveTo(marginLeft, canvas.height - marginBottom);
-            ctx.lineTo(marginLeft, 20);
-            ctx.stroke();
-            
-            // Leyenda de ejes
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
-            ctx.font = '10px Outfit';
-            ctx.fillText('X (mm)', canvas.width - 45, canvas.height - marginBottom + 15);
-            ctx.fillText('Y (mm)', marginLeft - 45, 30);
-            
-            // Graduación de ejes
-            ctx.strokeStyle = 'rgba(255, 255, 255, 0.15)';
-            ctx.fillStyle = 'rgba(255, 255, 255, 0.3)';
-            ctx.font = '9px Outfit';
-            for (let v = 0; v <= 200; v += 50) {
-                const {cx, cy} = toCanvas(v, 0);
-                ctx.fillText(v, cx - 8, canvas.height - marginBottom + 15);
-                ctx.beginPath();
-                ctx.moveTo(cx, canvas.height - marginBottom);
-                ctx.lineTo(cx, canvas.height - marginBottom - 5);
-                ctx.stroke();
-                
-                const {cx: cx_y, cy: cy_y} = toCanvas(0, v);
-                if (v > 0) {
-                    ctx.fillText(v, marginLeft - 25, cy_y + 3);
-                    ctx.beginPath();
-                    ctx.moveTo(marginLeft, cy_y);
-                    ctx.lineTo(marginLeft + 5, cy_y);
-                    ctx.stroke();
-                }
-            }
-        }
-        
-        function renderFrame() {
-            drawGrid();
-            
-            // 1. Origen en verde brillante
-            const origin = toCanvas(0, 0);
-            ctx.beginPath();
-            ctx.arc(origin.cx, origin.cy, 6, 0, 2 * Math.PI);
-            ctx.fillStyle = '#00ff88';
-            ctx.shadowColor = '#00ff88';
-            ctx.shadowBlur = 10;
-            ctx.fill();
-            ctx.shadowBlur = 0;
-            
-            ctx.fillStyle = '#00ff88';
-            ctx.font = 'bold 10px Outfit';
-            ctx.fillText('Origen (0,0)', origin.cx + 10, origin.cy + 12);
-            
-            // 2. Vértices en azul numerados cronológicamente
-            coordenadas.forEach((pt, idx) => {
-                if (idx === 0) return; // Salta el origen
-                const {cx, cy} = toCanvas(pt.x, pt.y);
-                
-                ctx.beginPath();
-                ctx.arc(cx, cy, 5, 0, 2 * Math.PI);
-                ctx.fillStyle = '#00f0ff';
-                ctx.shadowColor = '#00f0ff';
-                ctx.shadowBlur = 8;
-                ctx.fill();
-                ctx.shadowBlur = 0;
-                
-                ctx.fillStyle = '#f8fafc';
-                ctx.font = 'bold 10px Outfit';
-                ctx.fillText(`P${idx}`, cx + 8, cy - 4);
-            });
-            
-            // 3. Historial de líneas dibujadas
-            lineHistory.forEach(line => {
-                ctx.beginPath();
-                ctx.moveTo(line.from.cx, line.from.cy);
-                ctx.lineTo(line.to.cx, line.to.cy);
-                
-                if (line.operacion === 'Corte_Lineal' || line.operacion === 'Apagar_Soplete') {
-                    ctx.strokeStyle = '#ff3366'; // Rojo de corte activo
-                    ctx.lineWidth = 3.5;
-                    ctx.shadowColor = '#ff3366';
-                    ctx.shadowBlur = 4;
-                } else {
-                    ctx.strokeStyle = 'rgba(0, 240, 255, 0.4)'; // Traslado rápido celeste
-                    ctx.lineWidth = 1.5;
-                    ctx.setLineDash([5, 5]);
-                }
-                ctx.stroke();
-                ctx.setLineDash([]);
-                ctx.shadowBlur = 0;
-            });
-            
-            // 4. Dibujar segmento actual en progreso
-            if (currentStep < coordenadas.length - 1) {
-                const pFrom = coordenadas[currentStep];
-                const pTo = coordenadas[currentStep + 1];
-                
-                const from = toCanvas(pFrom.x, pFrom.y);
-                const to = toCanvas(pTo.x, pTo.y);
-                
-                // Interpolar coordenadas
-                const curCx = from.cx + (to.cx - from.cx) * t;
-                const curCy = from.cy + (to.cy - from.cy) * t;
-                
-                ctx.beginPath();
-                ctx.moveTo(from.cx, from.cy);
-                ctx.lineTo(curCx, curCy);
-                
-                const op = pTo.operacion;
-                if (op === 'Corte_Lineal' || op === 'Apagar_Soplete') {
-                    ctx.strokeStyle = '#ff3366';
-                    ctx.lineWidth = 3.5;
-                    ctx.shadowColor = '#ff3366';
-                    ctx.shadowBlur = 6;
-                } else {
-                    ctx.strokeStyle = 'rgba(0, 240, 255, 0.4)';
-                    ctx.lineWidth = 1.5;
-                    ctx.setLineDash([5, 5]);
-                }
-                ctx.stroke();
-                ctx.setLineDash([]);
-                ctx.shadowBlur = 0;
-                
-                // Mostrar el cabezal del soplete con chispas de fuego
-                drawTorch(curCx, curCy, op === 'Corte_Lineal' || op === 'Apagar_Soplete');
-                
-                t += speedFactor;
-                if (t >= 1) {
-                    lineHistory.push({ from, to, operacion: op });
-                    t = 0;
-                    currentStep++;
-                }
-                
-                animationId = setTimeout(renderFrame, 30);
+            if (data.aprobado) {
+                expertCard.className = 'expert-card success';
+                expertTitle.textContent = 'SISTEMA OPERATIVO - LUZ VERDE';
+                expertMsg.innerText = data.motivo;
+                document.getElementById('res-potencia').innerText = data.potencia;
+                document.getElementById('res-velocidad').innerText = data.velocidad;
+                document.getElementById('res-presion-min').innerText = `${data.presion_min.toFixed(1)} bar`;
+                document.getElementById('complex-badge').style.display = data.geometria_compleja ? 'block' : 'none';
+                paramsBox.style.display = 'grid';
+                consoleBox.innerHTML += '>> [DFS] Ruta aprobada. El visor 3D leerá /api/coordenadas cada 500ms.\n';
+                data.listado_pasos.forEach((paso) => { consoleBox.innerHTML += `${paso}\n`; });
+                iniciarPollingCoordenadas();
             } else {
-                // Dibujar cabezal de reposo final
-                const pLast = coordenadas[coordenadas.length - 1];
-                const last = toCanvas(pLast.x, pLast.y);
-                drawTorch(last.cx, last.cy, false);
-                
-                consoleBox.innerHTML += `>> [CNC] Proceso de corte finalizado. Cabezal retornado a origen o apagado.\\n`;
-                consoleBox.scrollTop = consoleBox.scrollHeight;
+                expertCard.className = 'expert-card error';
+                expertTitle.textContent = 'ALERTA - BLOQUEO DE SEGURIDAD';
+                expertMsg.innerText = data.motivo;
+                paramsBox.style.display = 'none';
+                consoleBox.innerHTML += `\n>> [ERROR] ${data.motivo}\n`;
             }
+            consoleBox.scrollTop = consoleBox.scrollHeight;
+        } catch (err) {
+            consoleBox.innerHTML += `\n>> [ERROR COMUNICACIÓN] ${err.message}\n`;
         }
-        
-        function drawTorch(cx, cy, isCutting) {
-            ctx.beginPath();
-            ctx.arc(cx, cy, 9, 0, 2 * Math.PI);
-            ctx.fillStyle = '#475569';
-            ctx.strokeStyle = '#cbd5e1';
-            ctx.lineWidth = 2.5;
-            ctx.fill();
-            ctx.stroke();
-            
-            ctx.beginPath();
-            ctx.arc(cx, cy, 3, 0, 2 * Math.PI);
-            ctx.fillStyle = '#ffffff';
-            ctx.fill();
-            
-            if (isCutting) {
-                // Llama de plasma CNC
-                ctx.beginPath();
-                ctx.arc(cx, cy, 16, 0, 2 * Math.PI);
-                let grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 16);
-                grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
-                grad.addColorStop(0.2, '#ffea00');
-                grad.addColorStop(0.6, '#ff3300');
-                grad.addColorStop(1, 'rgba(255, 0, 0, 0)');
-                ctx.fillStyle = grad;
-                ctx.shadowColor = '#ff5100';
-                ctx.shadowBlur = 12;
-                ctx.fill();
-                ctx.shadowBlur = 0;
-                
-                // Emisión de partículas
-                for (let i = 0; i < 5; i++) {
-                    const px = cx + (Math.random() - 0.5) * 25;
-                    const py = cy + (Math.random() - 0.5) * 25;
-                    ctx.beginPath();
-                    ctx.arc(px, py, Math.random() * 2.5, 0, 2 * Math.PI);
-                    ctx.fillStyle = '#ffb300';
-                    ctx.fill();
-                }
-            }
-        }
-        
-        renderFrame();
-    }
+    };
+
+    window.addEventListener('resize', resizeRenderer);
+    resizeRenderer();
+    iniciarPollingCoordenadas();
+    animate();
 </script>
 </body>
 </html>
 """
+
+
+def _valor_fila(row, columnas, default=0):
+    """
+    Obtiene el primer valor disponible de una fila de pandas buscando varios nombres
+    de columna posibles. Permite tolerar cambios menores en el Excel.
+    """
+    for columna in columnas:
+        if columna in row and pd.notna(row[columna]):
+            return row[columna]
+    return default
+
+
+def construir_payload_coordenada(row, figura, material, presion_gas):
+    """
+    Normaliza una fila de Excel al contrato JSON que consume el visor 3D.
+    """
+    return {
+        "x": float(_valor_fila(row, ["Coordenada_X", "X", "x"])),
+        "y": float(_valor_fila(row, ["Coordenada_Y", "Y", "y"])),
+        "z": float(_valor_fila(row, ["Coordenada_Z", "Z", "z"], 0)),
+        "presion_gas": float(presion_gas),
+        "material": str(material),
+        "figura": str(_valor_fila(row, ["Figura", "figura"], figura)),
+        "pasos_motor": int(_valor_fila(row, ["Pasos_Acumulados", "Pasos_Motor", "pasos_motor"], 0)),
+    }
 
 # ----------------- FLASK ROUTING -----------------
 
@@ -1124,6 +955,47 @@ def home():
     Sirve la interfaz HMI completa renderizando el template unificado.
     """
     return render_template_string(HTML_TEMPLATE)
+
+
+@app.route('/models/<path:filename>')
+def servir_modelo(filename):
+    """
+    Sirve modelos 3D exportados desde Meshy AI para el visor Three.js.
+    """
+    if filename != MODEL_FILENAME:
+        return jsonify({"error": "Modelo no encontrado."}), 404
+    return send_from_directory(app.root_path, filename)
+
+
+@app.route('/api/coordenadas')
+def obtener_coordenada_actual():
+    """
+    Envía al frontend la fila actual del Excel como JSON para animar el brazo CNC.
+    Cada llamada avanza al siguiente punto de la figura seleccionada, de modo que
+    el polling del visor simula una fuente de coordenadas en tiempo real.
+    """
+    global _current_coord_index
+
+    figura = request.args.get('figura', 'Cuadrado')
+    material = request.args.get('material', 'acero')
+    presion_gas = request.args.get('presion_gas', 5.0)
+
+    try:
+        presion_gas = float(presion_gas)
+    except ValueError:
+        return jsonify({"error": "presion_gas debe ser un valor numérico."}), 400
+
+    try:
+        df_figuras, _ = cargar_base_conocimientos()
+        df_figura = df_figuras[df_figuras['Figura'].str.lower() == figura.lower()].sort_values('Pasos_Acumulados')
+        if df_figura.empty:
+            return jsonify({"error": f"No se encontraron coordenadas para la figura '{figura}'."}), 404
+
+        row = df_figura.iloc[_current_coord_index % len(df_figura)]
+        _current_coord_index = (_current_coord_index + 1) % len(df_figura)
+        return jsonify(construir_payload_coordenada(row, figura, material, presion_gas))
+    except Exception as e:
+        return jsonify({"error": f"Error leyendo coordenadas desde Excel: {str(e)}"}), 500
 
 @app.route('/api/planificar', methods=['POST'])
 def planificar():
